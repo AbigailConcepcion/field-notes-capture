@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   CloudOff,
@@ -14,6 +14,7 @@ import { FieldNote, SearchResultItem, TradeType } from './types';
 import {
   bulkUpsertLocalNotes,
   getAllLocalNotes,
+  mergeServerNotes,
   saveLocalNote,
 } from './db/offlineStore';
 
@@ -65,34 +66,127 @@ export default function App() {
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [statusMessage, setStatusMessage] = useState<string>('');
 
-  const syncWithServer = async (currentNotes?: FieldNote[]) => {
-    if (!navigator.onLine) {
-      setStatusMessage('Offline mode active — notes safely stored on device.');
-      return;
-    }
-    setIsSyncing(true);
-    try {
-      const local = currentNotes ?? (await getAllLocalNotes());
-      const response = await fetch('/api/notes/sync', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ notes: local }),
-      });
+  const syncInProgress = useRef(false);
+  const syncRequested = useRef(false);
+
+  const downloadServerNotes = async () => {
+    const batchSize = 200;
+    let offset = 0;
+
+    while (navigator.onLine) {
+      const response = await fetch(
+        `/api/notes?limit=${batchSize}&offset=${offset}`
+      );
 
       if (!response.ok) {
-        throw new Error(`Sync request failed with status ${response.status}`);
+        throw new Error(
+          `Download request failed with status ${response.status}`
+        );
       }
 
       const data = (await response.json()) as { notes: FieldNote[] };
-      await bulkUpsertLocalNotes(data.notes);
-      setNotes(data.notes);
+
+      if (
+        !Array.isArray(data.notes) ||
+        data.notes.length > batchSize
+      ) {
+        throw new Error('Server returned an invalid notes response.');
+      }
+
+      if (data.notes.length > 0) {
+        await mergeServerNotes(data.notes);
+      }
+
+      offset += data.notes.length;
+
+      if (data.notes.length < batchSize) {
+        break;
+      }
+    }
+
+    if (!navigator.onLine) {
+      throw new Error('Connection lost during server download.');
+    }
+  };
+
+  const syncWithServer = async () => {
+    if (!navigator.onLine) {
+      return;
+    }
+
+    if (syncInProgress.current) {
+      syncRequested.current = true;
+      return;
+    }
+
+    syncInProgress.current = true;
+    setIsSyncing(true);
+
+    try {
+      do {
+        syncRequested.current = false;
+
+        await downloadServerNotes();
+
+        const local = await getAllLocalNotes();
+        const pendingNotes = local.filter((note) => !note.synced);
+        const batchSize = 200;
+
+        for (
+          let index = 0;
+          index < pendingNotes.length;
+          index += batchSize
+        ) {
+          const batch = pendingNotes.slice(index, index + batchSize);
+
+          const response = await fetch('/api/notes/sync', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ notes: batch }),
+          });
+
+          if (!response.ok) {
+            throw new Error(
+              `Sync request failed with status ${response.status}`
+            );
+          }
+
+          const data = (await response.json()) as { notes: FieldNote[] };
+
+          if (
+            !Array.isArray(data.notes) ||
+            data.notes.length !== batch.length
+          ) {
+            throw new Error('Server returned an incomplete sync response.');
+          }
+
+          await bulkUpsertLocalNotes(data.notes);
+        }
+      } while (syncRequested.current && navigator.onLine);
+
+      const refreshedNotes = await getAllLocalNotes();
+      setNotes(refreshedNotes);
       setStatusMessage('All field notes synced with server.');
     } catch {
+      syncRequested.current = false;
+
+      const refreshedNotes = await getAllLocalNotes().catch(() => null);
+
+      if (refreshedNotes) {
+        setNotes(refreshedNotes);
+      }
+
       setStatusMessage(
-        'Server unreachable — keeping local IndexedDB copy and will retry.'
+        'Sync incomplete — local notes are preserved. Will retry when online.'
       );
     } finally {
+      syncInProgress.current = false;
       setIsSyncing(false);
+
+      if (syncRequested.current && navigator.onLine) {
+        syncRequested.current = false;
+        void syncWithServer();
+      }
     }
   };
 
@@ -105,7 +199,7 @@ export default function App() {
         if (!active) return;
         setNotes(local);
         if (navigator.onLine) {
-          await syncWithServer(local);
+          await syncWithServer();
         } else {
           setStatusMessage('Offline mode active — notes safely stored on device.');
         }
@@ -157,7 +251,7 @@ export default function App() {
     setLocation('');
 
     if (navigator.onLine) {
-      await syncWithServer(updated);
+      await syncWithServer();
     } else {
       setStatusMessage('Saved offline to IndexedDB. Will auto-sync when online.');
     }
