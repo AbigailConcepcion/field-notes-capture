@@ -116,6 +116,34 @@ app.post('/api/notes/sync', (req, res) => {
   }
 });
 
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'Not found.' });
+});
+
+// Serve the built frontend (after `npm run build`) so one process runs the app.
+const distDir = path.resolve(__dirname, '../../dist');
+const indexHtml = path.join(distDir, 'index.html');
+
+if (fs.existsSync(indexHtml)) {
+  app.use(
+    express.static(distDir, {
+      index: false,
+      setHeaders(res, filePath) {
+        if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        } else {
+          res.setHeader('Cache-Control', 'no-cache');
+        }
+      },
+    }),
+  );
+
+  app.get('*', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-cache');
+    res.sendFile(indexHtml);
+  });
+}
+
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Field Notes API running on port ${PORT}`);
   console.log(`SQLite database: ${dbPath}`);
