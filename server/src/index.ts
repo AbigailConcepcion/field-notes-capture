@@ -1,34 +1,118 @@
 import express from 'express';
 import cors from 'cors';
-import path from 'node:path';
-import { mkdirSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { createStore } from './store.js';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { FieldNote } from '../src/types';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const DATA_FILE = path.join(__dirname, 'notes-data.json');
 
 const app = express();
-const dbPath = process.env.DB_PATH || path.resolve('data/fieldnotes.sqlite');
-if (dbPath !== ':memory:') mkdirSync(path.dirname(dbPath), { recursive: true });
-const store = createStore(dbPath);
+const PORT = 4000;
+
 app.use(cors());
-app.use(express.json({ limit: '32kb' }));
+app.use(express.json());
 
-app.get('/api/health', (_req, res) => res.json({ status: 'ok' }));
-app.post('/api/notes', (req, res) => {
-  try { res.status(201).json({ note: store.save(req.body ?? {}) }); }
-  catch (error) { res.status(400).json({ error: error instanceof Error ? error.message : 'Invalid note.' }); }
-});
+let writeQueue: Promise<void> = Promise.resolve();
+
+function enqueueWrite(task: () => void): Promise<void> {
+  writeQueue = writeQueue.then(task).catch((err) => {
+    console.error('Failed persisting field notes:', err);
+  });
+  return writeQueue;
+}
+
+function readNotes(): FieldNote[] {
+  if (!fs.existsSync(DATA_FILE)) {
+    const seedNotes: FieldNote[] = [
+      {
+        id: 'seed-101',
+        text: 'Main switchgear conduit pressure-tested and tagged; ready for Phase 2 wire pull.',
+        trade: 'Electrical',
+        location: 'Building B - Utility Room 2',
+        timestamp: new Date(Date.now() - 1000 * 60 * 60 * 5).toISOString(),
+        synced: true,
+      },
+      {
+        id: 'seed-102',
+        text: 'Chilled water riser flange leak isolated on north manifold; replacement gasket installed.',
+        trade: 'HVAC',
+        location: 'Tower A - Level 4 Mechanical',
+        timestamp: new Date(Date.now() - 1000 * 60 * 60 * 2).toISOString(),
+        synced: true,
+      },
+    ];
+    fs.writeFileSync(DATA_FILE, JSON.stringify(seedNotes, null, 2), 'utf-8');
+    return seedNotes;
+  }
+  const raw = fs.readFileSync(DATA_FILE, 'utf-8');
+  return JSON.parse(raw) as FieldNote[];
+}
+
+function writeNotes(notes: FieldNote[]): void {
+  fs.writeFileSync(DATA_FILE, JSON.stringify(notes, null, 2), 'utf-8');
+}
+
 app.get('/api/notes', (req, res) => {
-  const q = typeof req.query.q === 'string' ? req.query.q : '';
-  const notes = q ? store.search(q) : store.list();
-  res.json({ notes });
+  const q = String(req.query.q || '').trim().toLowerCase();
+  const tradeFilter = String(req.query.trade || '').trim();
+  const notes = readNotes();
+
+  const filtered = notes
+    .filter((note) => {
+      if (tradeFilter && tradeFilter !== 'All' && note.trade !== tradeFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        note.text.toLowerCase().includes(q) ||
+        note.trade.toLowerCase().includes(q) ||
+        note.location.toLowerCase().includes(q)
+      );
+    })
+    .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+  res.json({ notes: filtered });
 });
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const dist = path.resolve(here, '../../dist');
-app.use(express.static(dist));
-app.get('*', (_req, res, next) => {
-  res.sendFile(path.join(dist, 'index.html'), error => { if (error) next(); });
+app.post('/api/notes/sync', async (req, res) => {
+  const incoming = (req.body?.notes || []) as FieldNote[];
+  if (!Array.isArray(incoming)) {
+    res.status(400).json({ error: 'Invalid notes payload' });
+    return;
+  }
+
+  let merged: FieldNote[] = [];
+  await enqueueWrite(() => {
+    const existing = readNotes();
+    const noteMap = new Map<string, FieldNote>();
+
+    for (const item of existing) {
+      noteMap.set(item.id, item);
+    }
+
+    for (const item of incoming) {
+      if (!item.id || !item.text || !item.trade || !item.location || !item.timestamp) {
+        continue;
+      }
+      noteMap.set(item.id, {
+        ...item,
+        synced: true,
+      });
+    }
+
+    merged = Array.from(noteMap.values()).sort(
+      (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+    );
+
+    writeNotes(merged);
+  });
+
+  res.json({ notes: merged });
 });
 
-const port = Number(process.env.PORT || 4000);
-app.listen(port, () => console.log(`Fieldnotes API listening on http://localhost:${port}`));
+app.listen(PORT, () => {
+  console.log(`Field Notes API running at http://localhost:${PORT}`);
+});
