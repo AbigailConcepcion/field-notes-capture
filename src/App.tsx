@@ -1,110 +1,416 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Activity, ArrowDownUp, Check, ChevronDown, ClipboardList, Cloud, CloudOff, HardHat, MapPin, Plus, Search, Send, ShieldCheck, SlidersHorizontal, Wifi, WifiOff, X } from 'lucide-react';
-import { getLocalNotes, markSynced, saveLocal } from './offline';
-import { TRADES, type FieldNote, type Trade } from './types';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  CheckCircle2,
+  CloudOff,
+  Clock,
+  FileText,
+  MapPin,
+  PlusCircle,
+  RefreshCw,
+  Search,
+  Wrench,
+} from 'lucide-react';
+import { FieldNote, SearchResultItem, TradeType } from './types';
+import {
+  bulkUpsertLocalNotes,
+  getAllLocalNotes,
+  saveLocalNote,
+} from './db/offlineStore';
 
-type StoredNote = FieldNote & { synced: boolean };
-const formatDate = (value: string) => new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }).format(new Date(value));
+const TRADES: TradeType[] = [
+  'Electrical',
+  'HVAC',
+  'Plumbing',
+  'Structural',
+  'Civil / Site',
+  'Safety / QA',
+  'General',
+];
+
+function highlightMatch(text: string, query: string): React.ReactNode {
+  const trimmed = query.trim();
+  if (!trimmed) return text;
+  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const regex = new RegExp(`(${escaped})`, 'gi');
+  const parts = text.split(regex);
+
+  return (
+    <>
+      {parts.map((part, idx) =>
+        part.toLowerCase() === trimmed.toLowerCase() ? (
+          <mark
+            key={idx}
+            className="rounded bg-amber-400/30 px-1 text-amber-200 font-semibold"
+          >
+            {part}
+          </mark>
+        ) : (
+          <React.Fragment key={idx}>{part}</React.Fragment>
+        )
+      )}
+    </>
+  );
+}
 
 export default function App() {
-  const [notes, setNotes] = useState<StoredNote[]>([]);
-  const [query, setQuery] = useState('');
-  const [tradeFilter, setTradeFilter] = useState('All trades');
+  const [notes, setNotes] = useState<FieldNote[]>([]);
   const [text, setText] = useState('');
-  const [trade, setTrade] = useState<Trade>('General');
+  const [trade, setTrade] = useState<TradeType>('Electrical');
   const [location, setLocation] = useState('');
-  const [saving, setSaving] = useState(false);
-  const [online, setOnline] = useState(navigator.onLine);
-  const [toast, setToast] = useState('');
-  const [showComposer, setShowComposer] = useState(false);
-  const [serverAvailable, setServerAvailable] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [tradeFilter, setTradeFilter] = useState<string>('All');
+  const [isOnline, setIsOnline] = useState<boolean>(
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [statusMessage, setStatusMessage] = useState<string>('');
 
-  const refresh = useCallback(async () => {
-    if (navigator.onLine) {
-      try {
-        const response = await fetch('/api/notes');
-        if (response.ok) {
-          const payload = await response.json() as { notes: FieldNote[] };
-          const localBeforeMerge = await getLocalNotes();
-          const pendingIds = new Set(localBeforeMerge.filter(note => !note.synced).map(note => note.id));
-          for (const note of payload.notes) {
-            if (!pendingIds.has(note.id)) await saveLocal({ ...note, synced: true });
-          }
-        }
-      } catch { /* Keep the local cache usable when the API is unavailable. */ }
+  const syncWithServer = async (currentNotes?: FieldNote[]) => {
+    if (!navigator.onLine) {
+      setStatusMessage('Offline mode active — notes safely stored on device.');
+      return;
     }
-    const local = await getLocalNotes();
-    setNotes(local);
-  }, []);
+    setIsSyncing(true);
+    try {
+      const local = currentNotes ?? (await getAllLocalNotes());
+      const response = await fetch('/api/notes/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ notes: local }),
+      });
 
-  const syncPending = useCallback(async () => {
-    if (!navigator.onLine) return;
-    const local = await getLocalNotes();
-    const pending = local.filter(note => !note.synced);
-    for (const note of pending) {
-      try {
-        const response = await fetch('/api/notes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(note) });
-        if (!response.ok) continue;
-        await markSynced(note.id);
-      } catch { break; }
+      if (!response.ok) {
+        throw new Error(`Sync request failed with status ${response.status}`);
+      }
+
+      const data = (await response.json()) as { notes: FieldNote[] };
+      await bulkUpsertLocalNotes(data.notes);
+      setNotes(data.notes);
+      setStatusMessage('All field notes synced with server.');
+    } catch {
+      setStatusMessage(
+        'Server unreachable — keeping local IndexedDB copy and will retry.'
+      );
+    } finally {
+      setIsSyncing(false);
     }
-    await refresh();
-  }, [refresh]);
+  };
 
   useEffect(() => {
-    void refresh();
-    const onOnline = () => { setOnline(true); void syncPending(); };
-    const onOffline = () => setOnline(false);
-    window.addEventListener('online', onOnline);
-    window.addEventListener('offline', onOffline);
-    void fetch('/api/health').then(r => setServerAvailable(r.ok)).catch(() => setServerAvailable(false));
-    return () => { window.removeEventListener('online', onOnline); window.removeEventListener('offline', onOffline); };
-  }, [refresh, syncPending]);
+    let active = true;
 
-  useEffect(() => { if (online) void syncPending(); }, [online, syncPending]);
+    const init = async () => {
+      try {
+        const local = await getAllLocalNotes();
+        if (!active) return;
+        setNotes(local);
+        if (navigator.onLine) {
+          await syncWithServer(local);
+        } else {
+          setStatusMessage('Offline mode active — notes safely stored on device.');
+        }
+      } catch {
+        if (active) {
+          setStatusMessage('Unable to access IndexedDB in this browser context.');
+        }
+      }
+    };
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLocaleLowerCase();
-    return notes.filter(note => (tradeFilter === 'All trades' || note.trade === tradeFilter)
-      && (!q || [note.text, note.trade, note.location].some(value => value.toLocaleLowerCase().includes(q))));
-  }, [notes, query, tradeFilter]);
+    void init();
 
-  async function submitNote(event: React.FormEvent) {
-    event.preventDefault();
-    const cleanText = text.trim(); const cleanLocation = location.trim();
-    if (!cleanText || !cleanLocation || saving) return;
-    setSaving(true);
-    const note: StoredNote = { id: crypto.randomUUID(), text: cleanText, trade, location: cleanLocation, createdAt: new Date().toISOString(), synced: false };
-    try {
-      await saveLocal(note);
-      await refresh();
-      setText(''); setLocation(''); setShowComposer(false);
-      setToast(online ? 'Note saved. Syncing to the server…' : 'Saved on this device. It will sync when you’re back online.');
-      if (online) await syncPending();
-    } catch {
-      setToast('Could not save this note locally. Check available device storage and try again.');
-    } finally { setSaving(false); window.setTimeout(() => setToast(''), 4200); }
-  }
+    const handleOnline = () => {
+      setIsOnline(true);
+      void syncWithServer();
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+      setStatusMessage('You are offline. New notes will queue locally.');
+    };
 
-  const pendingCount = notes.filter(note => !note.synced).length;
-  return <main className="app-shell">
-    <header className="topbar">
-      <a className="brand" href="#top" aria-label="Fieldnotes home"><span className="brand-mark"><ClipboardList size={20}/></span><span>fieldnotes<span className="brand-period">.</span></span></a>
-      <div className="topbar-right"><span className={`connection-pill ${online ? 'is-online' : 'is-offline'}`}>{online ? <Wifi size={13}/> : <WifiOff size={13}/>} {online ? 'Online' : 'Offline mode'}</span><div className="avatar">FC</div></div>
-    </header>
-    <section className="hero" id="top">
-      <div className="hero-copy"><div className="eyebrow"><span className="eyebrow-line"/> CREW KNOWLEDGE, CAPTURED</div><h1>Good work leaves<br/><em>a paper trail.</em></h1><p>Field notes from the people who know the site best. Capture what matters, find it when you need it.</p><div className="hero-meta"><span><ShieldCheck size={15}/> Built for the field</span><span><Cloud size={15}/> Offline-tolerant</span></div></div>
-      <div className="hero-graphic" aria-hidden="true"><div className="graphic-grid"/><div className="graphic-card card-back"><span>FIELD REPORT / 024</span><div className="fake-lines"><i/><i/><i/></div></div><div className="graphic-card card-front"><div className="graphic-card-top"><span className="green-dot"/> SITE NOTE</div><div className="graphic-big">Keep the<br/><b>details.</b></div><div className="graphic-card-foot"><span>CREW LOG</span><span>01 / 26</span></div></div><div className="graphic-stamp"><HardHat size={21}/><span>ON SITE<br/>ON RECORD</span></div></div>
-    </section>
-    <section className="workspace">
-      <div className="section-heading"><div><div className="eyebrow dark"><span className="eyebrow-line"/> THE SITE LOG</div><h2>Field notes <span className="count">{notes.length.toString().padStart(2, '0')}</span></h2></div><button className="primary-button" onClick={() => setShowComposer(true)}><Plus size={17}/> New field note</button></div>
-      <div className="toolbar"><label className="search-box"><Search size={17}/><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search notes, trades, locations…" aria-label="Search field notes"/>{query && <button className="clear-search" onClick={() => setQuery('')} aria-label="Clear search"><X size={15}/></button>}<kbd>⌘ K</kbd></label><label className="filter-select"><SlidersHorizontal size={15}/><select value={tradeFilter} onChange={e => setTradeFilter(e.target.value)} aria-label="Filter by trade"><option>All trades</option>{TRADES.map(item => <option key={item}>{item}</option>)}</select><ChevronDown size={14}/></label><button className="sort-button" onClick={() => setNotes(current => [...current].reverse())} title="Reverse note order"><ArrowDownUp size={16}/></button></div>
-      <div className="results-label"><span>{query ? `${filtered.length} MATCHING NOTES` : 'LATEST NOTES'}</span><span>{pendingCount ? `${pendingCount} WAITING TO SYNC` : 'ALL NOTES SYNCED'}</span></div>
-      {filtered.length ? <div className="notes-list">{filtered.map((note, index) => <article className="note-row" key={note.id}><div className="note-index">{String(index + 1).padStart(2, '0')}</div><div className="note-main"><div className="note-tags"><span className={`trade-tag trade-${note.trade.toLowerCase()}`}>{note.trade}</span>{!note.synced && <span className="pending-tag"><Activity size={11}/> LOCAL ONLY</span>}</div><p className="note-text">{note.text}</p><div className="note-meta"><span><MapPin size={13}/>{note.location}</span><span className="meta-dot">·</span><span>{formatDate(note.createdAt)}</span></div></div><div className="note-status" title={note.synced ? 'Synced to server' : 'Waiting to sync'}>{note.synced ? <Check size={16}/> : <CloudOff size={16}/>}</div></article>)}</div> : <div className="empty-state"><div className="empty-icon"><Search size={21}/></div><h3>{notes.length ? 'No notes found' : 'The log starts here.'}</h3><p>{notes.length ? 'Try another search term or change the trade filter.' : 'Capture the first useful detail from your site.'}</p>{!notes.length && <button className="text-button" onClick={() => setShowComposer(true)}>Create your first note <span>→</span></button>}</div>}
-      <footer className="workspace-footer"><span>FIELDNOTES / CREW LOG</span><span>{serverAvailable ? 'SERVER CONNECTED' : 'LOCAL-FIRST MODE'} <span className="footer-dot"/></span></footer>
-    </section>
-    <footer className="page-footer"><span>LESS GUESSWORK. BETTER HANDOVERS.</span><span>MADE FOR THE PEOPLE ON SITE.</span></footer>
-    {toast && <div className="toast" role="status"><Check size={16}/>{toast}</div>}
-    {showComposer && <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) setShowComposer(false); }}><section className="composer" role="dialog" aria-modal="true" aria-labelledby="composer-title"><div className="composer-head"><div><div className="eyebrow dark"><span className="eyebrow-line"/> NEW ENTRY</div><h2 id="composer-title">Add a field note<span className="brand-period">.</span></h2></div><button className="icon-button" onClick={() => setShowComposer(false)} aria-label="Close"><X size={19}/></button></div><form onSubmit={submitNote}><label className="field-label" htmlFor="note-text">WHAT HAPPENED?</label><textarea id="note-text" value={text} onChange={e => setText(e.target.value)} maxLength={2000} placeholder="Record the detail someone on the next shift will need…" required autoFocus/><div className="character-count">{text.length} / 2,000</div><div className="form-grid"><label><span className="field-label">TRADE</span><select value={trade} onChange={e => setTrade(e.target.value as Trade)}>{TRADES.map(item => <option key={item}>{item}</option>)}</select></label><label><span className="field-label">LOCATION</span><span className="location-input"><MapPin size={15}/><input value={location} onChange={e => setLocation(e.target.value)} maxLength={160} placeholder="e.g. Level 2, North wing" required/></span></label></div><div className="composer-note"><Cloud size={15}/><span>{online ? 'Saved locally first, then synced to the server.' : 'Offline right now. This note stays on this device and syncs when reconnected.'}</span></div><button className="primary-button submit-button" type="submit" disabled={!text.trim() || !location.trim() || saving}>{saving ? 'Saving…' : 'Save field note'} <Send size={15}/></button></form></section></div>}
-  </main>;
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    return () => {
+      active = false;
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!text.trim() || !location.trim()) return;
+
+    const newNote: FieldNote = {
+      id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      text: text.trim(),
+      trade,
+      location: location.trim(),
+      timestamp: new Date().toISOString(),
+      synced: false,
+    };
+
+    await saveLocalNote(newNote);
+    const updated = [newNote, ...notes];
+    setNotes(updated);
+    setText('');
+    setLocation('');
+
+    if (navigator.onLine) {
+      await syncWithServer(updated);
+    } else {
+      setStatusMessage('Saved offline to IndexedDB. Will auto-sync when online.');
+    }
+  };
+
+  const searchResults: SearchResultItem[] = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return notes
+      .filter((note) => {
+        if (tradeFilter !== 'All' && note.trade !== tradeFilter) return false;
+        if (!q) return true;
+        return (
+          note.text.toLowerCase().includes(q) ||
+          note.trade.toLowerCase().includes(q) ||
+          note.location.toLowerCase().includes(q)
+        );
+      })
+      .map((note) => {
+        const matchedFields: Array<'text' | 'trade' | 'location'> = [];
+        if (q) {
+          if (note.text.toLowerCase().includes(q)) matchedFields.push('text');
+          if (note.trade.toLowerCase().includes(q)) matchedFields.push('trade');
+          if (note.location.toLowerCase().includes(q)) matchedFields.push('location');
+        }
+        return { note, matchedFields };
+      });
+  }, [notes, searchQuery, tradeFilter]);
+
+  const unsyncedCount = useMemo(
+    () => notes.filter((n) => !n.synced).length,
+    [notes]
+  );
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100">
+      <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur sticky top-0 z-10">
+        <div className="max-w-5xl mx-auto px-4 py-4 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="text-lg font-bold tracking-tight text-white flex items-center gap-2">
+              <FileText className="w-5 h-5 text-amber-400" />
+              Field Notes Capture
+            </h1>
+            <p className="text-xs text-slate-400">
+              Offline-tolerant crew field log & source-verified search
+            </p>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium ${
+                isOnline
+                  ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                  : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+              }`}
+            >
+              {isOnline ? (
+                <>
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Online
+                </>
+              ) : (
+                <>
+                  <CloudOff className="w-3.5 h-3.5" />
+                  Offline Mode
+                </>
+              )}
+            </span>
+
+            <button
+              type="button"
+              onClick={() => void syncWithServer()}
+              disabled={!isOnline || isSyncing}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 px-3 py-1.5 text-xs font-medium text-slate-200 border border-slate-700 transition"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+              {unsyncedCount > 0 ? `Sync (${unsyncedCount})` : 'Synced'}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-5xl mx-auto px-4 py-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <section className="lg:col-span-5">
+          <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-lg">
+            <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-300 mb-4 flex items-center gap-2">
+              <PlusCircle className="w-4 h-4 text-amber-400" />
+              Log Field Note
+            </h2>
+
+            <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">
+                  Trade
+                </label>
+                <select
+                  value={trade}
+                  onChange={(e) => setTrade(e.target.value as TradeType)}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-amber-400 focus:outline-none"
+                >
+                  {TRADES.map((t) => (
+                    <option key={t} value={t}>
+                      {t}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">
+                  Location / Zone
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g., Building B - Level 2 East Corridor"
+                  value={location}
+                  onChange={(e) => setLocation(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">
+                  Field Observation / Note
+                </label>
+                <textarea
+                  rows={4}
+                  required
+                  placeholder="Describe work completed, blockers, material checks, or inspection details..."
+                  value={text}
+                  onChange={(e) => setText(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
+                />
+              </div>
+
+              <button
+                type="submit"
+                className="w-full rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold py-2.5 text-sm transition cursor-pointer"
+              >
+                Save Field Note
+              </button>
+            </form>
+
+            {statusMessage && (
+              <p className="mt-3 text-xs text-slate-400 border-t border-slate-800 pt-2.5">
+                {statusMessage}
+              </p>
+            )}
+          </div>
+        </section>
+
+        <section className="lg:col-span-7 space-y-4">
+          <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 shadow-lg space-y-3">
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
+              <input
+                type="text"
+                placeholder="Search notes by keyword, trade, or location..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 pl-9 pr-3 py-2 text-sm text-white placeholder-slate-500 focus:border-amber-400 focus:outline-none"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {['All', ...TRADES].map((item) => (
+                <button
+                  key={item}
+                  type="button"
+                  onClick={() => setTradeFilter(item)}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                    tradeFilter === item
+                      ? 'bg-amber-500 text-slate-950'
+                      : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                  }`}
+                >
+                  {item}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between text-xs text-slate-400 px-1">
+            <span>
+              Showing <strong className="text-slate-200">{searchResults.length}</strong>{' '}
+              {searchResults.length === 1 ? 'source note' : 'source notes'}
+            </span>
+            {searchQuery.trim() && (
+              <span>Matching query: &ldquo;{searchQuery.trim()}&rdquo;</span>
+            )}
+          </div>
+
+          <div className="space-y-3">
+            {searchResults.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-800 p-8 text-center text-sm text-slate-400">
+                No matching field notes found. Try clearing your filter or logging a new note.
+              </div>
+            ) : (
+              searchResults.map(({ note, matchedFields }) => (
+                <article
+                  key={note.id}
+                  className="rounded-xl border border-slate-800 bg-slate-900/90 p-4 space-y-2.5 hover:border-slate-700 transition"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 border border-amber-500/30 px-2 py-0.5 text-xs font-medium text-amber-300">
+                        <Wrench className="w-3 h-3" />
+                        {highlightMatch(note.trade, searchQuery)}
+                      </span>
+                      <span className="inline-flex items-center gap-1 text-xs text-slate-300">
+                        <MapPin className="w-3.5 h-3.5 text-slate-400" />
+                        {highlightMatch(note.location, searchQuery)}
+                      </span>
+                    </div>
+
+                    <span
+                      className={`text-[11px] px-2 py-0.5 rounded-full ${
+                        note.synced
+                          ? 'bg-emerald-500/10 text-emerald-400'
+                          : 'bg-amber-500/10 text-amber-300'
+                      }`}
+                    >
+                      {note.synced ? 'Synced' : 'Pending Sync'}
+                    </span>
+                  </div>
+
+                  <div className="rounded-lg bg-slate-950/90 border border-slate-800/80 p-3">
+                    <div className="text-[10px] uppercase tracking-wider text-slate-500 mb-1">
+                      Source Note ({note.id})
+                    </div>
+                    <p className="text-sm text-slate-100 leading-relaxed whitespace-pre-wrap">
+                      {highlightMatch(note.text, searchQuery)}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+                    <span className="inline-flex items-center gap-1">
+                      <Clock className="w-3.5 h-3.5" />
+                      {new Date(note.timestamp).toLocaleString()}
+                    </span>
+
+                    {matchedFields.length > 0 && (
+                      <span className="text-[11px] text-amber-300/90">
+                        Matched in: {matchedFields.join(', ')}
+                      </span>
+                    )}
+                  </div>
+                </article>
+              ))
+            )}
+          </div>
+        </section>
+      </main>
+    </div>
+  );
 }
