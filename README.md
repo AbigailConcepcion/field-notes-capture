@@ -3,9 +3,9 @@
 A small TypeScript/React field-notes app designed for intermittent site connectivity.
 
 ## Features
-- Capture a note with text, trade, location, and an automatically generated timestamp.
+- Capture a note with text, trade, location, and an automatically generated timestamp (`createdAt`).
 - Persist immediately in browser IndexedDB so a note survives refreshes and offline sessions.
-- Queue unsynced notes and retry when the browser comes back online. Stable note IDs make retries idempotent.
+- Queue unsynced notes and retry when the browser comes back online. Stable note IDs (`id`) make retries idempotent.
 - Store server-side in SQLite and search full note text, trade, and location with SQLite FTS5.
 - Search results render the original source note and its metadata, not just a match fragment.
 - Trade filtering, empty states, validation, and connection/sync status.
@@ -24,22 +24,3 @@ A small TypeScript/React field-notes app designed for intermittent site connecti
 ```bash
 npm install
 npm run dev
-```
-The Vite client runs at `http://localhost:5173`; API runs at `http://localhost:4000`.
-
-## Verify
-```bash
-npm test
-npm run build
-```
-
-## API
-- `GET /api/health` → `{ "status": "ok" }`
-- `POST /api/notes` with `{ "id?", "text", "trade", "location", "createdAt?" }` → `{ "note": FieldNote }`
-- `GET /api/notes?q=panel` → `{ "notes": FieldNote[] }`
-- `GET /api/notes` → latest notes
-
-Valid trades: `Electrical`, `Plumbing`, `HVAC`, `Carpentry`, `General`, `Other`.
-
-## Production note
-Use a persistent disk for `DB_PATH` when deploying the API. IndexedDB is device/browser-local; offline notes on one device sync to the server once connectivity and the API are available. For a multi-device production deployment, add authentication and per-user/site authorization before exposing crew data.
