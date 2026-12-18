@@ -1,0 +1,18 @@
+{
+  "name": "Fieldnotes",
+  "short_name": "Fieldnotes",
+  "description": "Offline-tolerant field notes for crews and site teams.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f4f4ee",
+  "theme_color": "#14221d",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
